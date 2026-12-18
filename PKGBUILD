@@ -15,7 +15,7 @@
 
 pkgname=niri-custom-git
 pkgver=f9be2c8
-pkgrel=1
+pkgrel=3
 pkgdesc="Scrollable-tiling Wayland compositor"
 arch=(x86_64 aarch64)
 url="https://github.com/ogios/${pkgname%-git}"
@@ -36,8 +36,9 @@ optdepends=('fuzzel: application launcher similar to rofi drun mode'
 provides=(${pkgname%-git}=${pkgver} niri=${pkgver})
 conflicts=(${pkgname%-git}-bin ${pkgname%-git} niri niri-bin niri-git)
 options=(!debug !lto !strip)
-source=(${pkgname%-git}::git-lfs+$url.git)
-b2sums=('SKIP')
+source=(${pkgname%-git}::git-lfs+$url.git smithay-nvidia-read-fence.patch)
+b2sums=('SKIP'
+        '18d3bab2a87e8719fab014c9d66ee7f516508430613f66831d2824feea016777e7dd26bb80f47022b30438804adcd69d5400a717f5bda5fa0cbbefedc865cbc0')
 
 pkgver() {
   cd ${pkgname%-git}
@@ -63,7 +64,26 @@ build() {
   export CARGO_HOME=${srcdir}/${pkgname%-git}/.cargo    # Use downloaded earlier from src directory, not from ~/.cargo
   export CARGO_TARGET_DIR=target                        # Place the output in target relative to the current directory
 
-  cargo build --frozen --release
+  # Override only this build's Smithay; leave the shared Cargo checkout untouched.
+  local smithay_rev=2bfaac35071c939d093102ccb4edec072c55fe5b
+  local checkout=("$CARGO_HOME"/git/checkouts/smithay-*/"${smithay_rev:0:7}")
+  local patched="$srcdir/smithay-nvidia"
+  [[ $(git -C "${checkout[0]}" rev-parse HEAD) == "$smithay_rev" ]] || return 1
+  mkdir -p "$patched"
+  git -C "${checkout[0]}" archive "$smithay_rev" | tar -x -C "$patched"
+  patch -d "$patched" -p1 --fuzz=0 < "$srcdir/smithay-nvidia-read-fence.patch"
+
+  # The two path dependencies have no git source in the package-local lockfile.
+  local overrides=(
+    --config 'patch."https://github.com/Smithay/smithay.git".smithay.path="../smithay-nvidia"'
+    --config 'patch."https://github.com/Smithay/smithay.git".smithay-drm-extras.path="../smithay-nvidia/smithay-drm-extras"'
+  )
+  (
+    cp Cargo.lock "$srcdir/Cargo.lock.original"
+    trap 'cp "$srcdir/Cargo.lock.original" Cargo.lock' EXIT
+    sed -i "\\|^source = \"git+https://github.com/Smithay/smithay.git?rev=$smithay_rev#$smithay_rev\"$|d" Cargo.lock
+    cargo build --frozen --release "${overrides[@]}"
+  )
 }
 
 package() {

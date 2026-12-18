@@ -1,0 +1,59 @@
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -398,6 +398,7 @@
+     gl_version: GlVersion,
+     pub(crate) extensions: Vec<String>,
+     is_software: bool,
++    pub(super) skip_private_read_fences: bool,
+     capabilities: Vec<Capability>,
+
+     // shaders
+@@ -737,6 +738,7 @@
+
+             extensions: exts,
+             is_software,
++            skip_private_read_fences: false,
+             gl_version,
+             capabilities,
+
+@@ -3097,7 +3099,11 @@
+             drop(scope);
+
+             if self.renderer.capabilities.contains(&Capability::Fencing) {
+-                sync_lock.update_read(gl);
++                // A private context already orders its own texture reads and writes.
++                // Retain the original synchronization for all shared contexts.
++                if !self.renderer.skip_private_read_fences || self.renderer.egl.is_shared() {
++                    sync_lock.update_read(gl);
++                }
+             } else if self.renderer.egl.is_shared() {
+                 gl.Finish();
+             };
+--- a/src/backend/renderer/multigpu/gbm.rs
++++ b/src/backend/renderer/multigpu/gbm.rs
+@@ -185,7 +185,24 @@
+                     let context =
+                         EGLContext::new_with_priority(display, self.context_priority.unwrap_or_default())
+                             .map_err(Error::Egl)?;
+-                    unsafe { GlesRenderer::new(context).map_err(Error::Gl)? }.into()
++                    let mut renderer = unsafe { GlesRenderer::new(context).map_err(Error::Gl)? };
++                    // Smithay #2239: NVIDIA retains host memory per GL sync object.
++                    // Niri never adds share-group members to these private GBM contexts.
++                    // Revisit before introducing dynamic context sharing.
++                    if std::env::var_os("NIRI_KEEP_TEXTURE_READ_FENCES").is_none() {
++                        let nvidia = renderer.with_context(|gl| {
++                            let vendor = unsafe { gl.GetString(crate::backend::renderer::gles::ffi::VENDOR) };
++                            !vendor.is_null()
++                                && unsafe { std::ffi::CStr::from_ptr(vendor.cast()) }
++                                    .to_bytes()
++                                    .starts_with(b"NVIDIA")
++                        })?;
++                        if nvidia && !renderer.egl_context().is_shared() {
++                            tracing::info!("Skipping NVIDIA texture read fences on private GBM context");
++                            renderer.skip_private_read_fences = true;
++                        }
++                    }
++                    renderer.into()
+                 };
+
+                 Ok(GbmGlesDevice {
