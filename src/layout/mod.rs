@@ -19,10 +19,10 @@
 //! 2. Connecting an output must not change the layout for any workspaces that were never on that
 //!    output.
 //!
-//! Therefore, we implement the following logic: every workspace keeps track of which output it
-//! originated on—its *original output*. When an output disconnects, its workspaces are appended to
-//! the (potentially new) primary output, but remember their original output. Then, if the original
-//! output connects again, all workspaces originally from there move back to that output.
+//! Therefore, we implement the following logic: every workspace keeps track of its ordered
+//! original output candidates. When an output disconnects, its workspaces move to the first
+//! connected candidate or the (potentially new) primary output. When a higher-priority candidate
+//! connects, matching workspaces move to it.
 //!
 //! In order to avoid surprising behavior, if the user creates or moves any new windows onto a
 //! workspace, it forgets its original output, and its current output becomes its original output.
@@ -199,7 +199,6 @@ pub trait LayoutElement {
     }
 
     /// Renders the background effect behind the main surface of the element.
-    #[allow(clippy::too_many_arguments)]
     fn render_background_effect(
         &self,
         _ctx: RenderCtx<GlesRenderer>,
@@ -764,21 +763,31 @@ impl<W: LayoutElement> Layout<W> {
                 primary_idx,
                 active_monitor_idx,
             } => {
-                let primary = &mut monitors[primary_idx];
-
-                let mut stopped_primary_ws_switch = false;
-
+                let new_output_idx = monitors.len();
                 let mut workspaces = vec![];
-                for i in (0..primary.workspaces.len()).rev() {
-                    if primary.workspaces[i].original_output.matches(&output) {
-                        let ws = primary.workspaces.remove(i);
+                for source_idx in 0..monitors.len() {
+                    let mut stopped_ws_switch = false;
+
+                    for i in (0..monitors[source_idx].workspaces.len()).rev() {
+                        let preferred = monitors[source_idx].workspaces[i].find_preferred_output(
+                            monitors
+                                .iter()
+                                .map(|monitor| &monitor.output)
+                                .chain(std::iter::once(&output)),
+                        ) == Some(new_output_idx);
+                        if !preferred {
+                            continue;
+                        }
+
+                        let source = &mut monitors[source_idx];
+                        let ws = source.workspaces.remove(i);
 
                         // FIXME: this can be coded in a way that the workspace switch won't be
                         // affected if the removed workspace is invisible. But this is good enough
                         // for now.
-                        if primary.workspace_switch.is_some() {
-                            primary.workspace_switch = None;
-                            stopped_primary_ws_switch = true;
+                        if source.workspace_switch.is_some() {
+                            source.workspace_switch = None;
+                            stopped_ws_switch = true;
                         }
 
                         // The user could've closed a window while remaining on this workspace, on
@@ -788,7 +797,7 @@ impl<W: LayoutElement> Layout<W> {
                             workspaces.push(ws);
                         }
 
-                        if i <= primary.active_workspace_idx
+                        if i <= source.active_workspace_idx
                             // Generally when moving the currently active workspace, we want to
                             // fall back to the workspace above, so as not to end up on the last
                             // empty workspace. However, with empty workspace above first, when
@@ -799,27 +808,27 @@ impl<W: LayoutElement> Layout<W> {
                             // workspaces set up across multiple monitors. Without this check, the
                             // first monitor to connect can end up with the first empty workspace
                             // focused instead of the first named workspace.
-                            && !(primary.options.layout.empty_workspace_above_first
-                                && primary.active_workspace_idx == 1)
+                            && !(source.options.layout.empty_workspace_above_first
+                                && source.active_workspace_idx == 1)
                         {
-                            primary.active_workspace_idx =
-                                primary.active_workspace_idx.saturating_sub(1);
+                            source.active_workspace_idx =
+                                source.active_workspace_idx.saturating_sub(1);
                         }
                     }
+
+                    let source = &mut monitors[source_idx];
+
+                    // If we stopped a workspace switch, then we might need to clean up workspaces.
+                    // Also if empty_workspace_above_first is set and there are only 2 workspaces
+                    // left, both will be empty and one of them needs to be removed.
+                    // clean_up_workspaces takes care of this.
+                    if stopped_ws_switch
+                        || (source.options.layout.empty_workspace_above_first
+                            && source.workspaces.len() == 2)
+                    {
+                        source.clean_up_workspaces();
+                    }
                 }
-
-                // If we stopped a workspace switch, then we might need to clean up workspaces.
-                // Also if empty_workspace_above_first is set and there are only 2 workspaces left,
-                // both will be empty and one of them needs to be removed. clean_up_workspaces
-                // takes care of this.
-
-                if stopped_primary_ws_switch
-                    || (primary.options.layout.empty_workspace_above_first
-                        && primary.workspaces.len() == 2)
-                {
-                    primary.clean_up_workspaces();
-                }
-
                 workspaces.reverse();
 
                 let ws_id_to_activate = self.last_active_workspace_id.remove(&output.name());
@@ -907,8 +916,18 @@ impl<W: LayoutElement> Layout<W> {
                         active_monitor_idx = active_monitor_idx.saturating_sub(1);
                     }
 
-                    let primary = &mut monitors[primary_idx];
-                    primary.append_workspaces(workspaces);
+                    for target_idx in 0..monitors.len() {
+                        let target_workspaces = workspaces
+                            .extract_if(.., |ws| {
+                                ws.find_preferred_output(
+                                    monitors.iter().map(|monitor| &monitor.output),
+                                )
+                                .unwrap_or(primary_idx)
+                                    == target_idx
+                            })
+                            .collect();
+                        monitors[target_idx].append_workspaces(target_workspaces);
+                    }
 
                     MonitorSet::Normal {
                         monitors,
@@ -949,7 +968,6 @@ impl<W: LayoutElement> Layout<W> {
     /// Adds a new window to the layout.
     ///
     /// Returns an output that the window was added to, if there were any outputs.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_window(
         &mut self,
         window: W,
@@ -1445,24 +1463,39 @@ impl<W: LayoutElement> Layout<W> {
     /// Computes the window-geometry-relative target rect for popup unconstraining.
     ///
     /// We will try to fit popups inside this rect.
-    pub fn popup_target_rect(&self, window: &W::Id) -> Rectangle<f64, Logical> {
+    ///
+    /// If `overflow` is true, prefer to return the working area region even for the scrolling
+    /// layout where popups are normally kept constrained to the column width. This is used for
+    /// IME popups where this is a more expected behavior.
+    pub fn popup_target_rect(&self, window: &W::Id, overflow: bool) -> Rectangle<f64, Logical> {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == window {
-                // Follow the scrolling layout logic and fit the popup horizontally within the
-                // window geometry.
-                let width = move_.tile.window_size().w;
-                let height = output_size(&move_.output).h;
-                let mut target = Rectangle::from_size(Size::from((width, height)));
-                // FIXME: ideally this shouldn't include the tile render offset, but the code
-                // duplication would be a bit annoying for this edge case.
-                target.loc.y -= move_.tile_render_location(1.).y;
-                target.loc.y -= move_.tile.window_loc().y;
+                // Follow the scrolling layout logic.
+                let output_size = output_size(&move_.output);
+                let tile_pos = move_.tile_render_location(1.);
+
+                let target = if overflow {
+                    let mut target = Rectangle::from_size(output_size);
+                    target.loc -= tile_pos;
+                    target.loc -= move_.tile.window_loc();
+                    target
+                } else {
+                    let width = move_.tile.window_size().w;
+                    let height = output_size.h;
+                    let mut target = Rectangle::from_size(Size::from((width, height)));
+                    // FIXME: ideally this shouldn't include the tile render offset, but the code
+                    // duplication would be a bit annoying for this edge case.
+                    target.loc.y -= tile_pos.y;
+                    target.loc.y -= move_.tile.window_loc().y;
+                    target
+                };
+
                 return target;
             }
         }
 
         self.workspaces()
-            .find_map(|(_, _, ws)| ws.popup_target_rect(window))
+            .find_map(|(_, _, ws)| ws.popup_target_rect(window, overflow))
             .unwrap()
     }
 
@@ -1807,37 +1840,37 @@ impl<W: LayoutElement> Layout<W> {
         self.monitors().map(|mon| &mon.output)
     }
 
-    pub fn move_left(&mut self) {
+    pub fn move_left(&mut self, focus: bool) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_left();
+        workspace.move_left(focus);
     }
 
-    pub fn move_right(&mut self) {
+    pub fn move_right(&mut self, focus: bool) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_right();
+        workspace.move_right(focus);
     }
 
-    pub fn move_column_to_first(&mut self) {
+    pub fn move_column_to_first(&mut self, focus: bool) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_column_to_first();
+        workspace.move_column_to_first(focus);
     }
 
-    pub fn move_column_to_last(&mut self) {
+    pub fn move_column_to_last(&mut self, focus: bool) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_column_to_last();
+        workspace.move_column_to_last(focus);
     }
 
     pub fn move_column_left_or_to_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.move_left() {
+            if workspace.move_left(true) {
                 return false;
             }
         }
@@ -1848,7 +1881,7 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn move_column_right_or_to_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.move_right() {
+            if workspace.move_right(true) {
                 return false;
             }
         }
@@ -1857,25 +1890,25 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
-    pub fn move_column_to_index(&mut self, index: usize) {
+    pub fn move_column_to_index(&mut self, index: usize, focus: bool) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_column_to_index(index);
+        workspace.move_column_to_index(index, focus);
     }
 
-    pub fn move_down(&mut self) {
+    pub fn move_down(&mut self, focus: bool) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_down();
+        workspace.move_down(focus);
     }
 
-    pub fn move_up(&mut self) {
+    pub fn move_up(&mut self, focus: bool) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_up();
+        workspace.move_up(focus);
     }
 
     pub fn move_down_or_to_workspace_down(&mut self) {
@@ -2177,6 +2210,105 @@ impl<W: LayoutElement> Layout<W> {
         monitor.move_to_workspace(window, idx, activate);
     }
 
+    /// Moves the focused window to a new workspace right below or above the reference workspace.
+    ///
+    /// Without a reference, uses the active workspace. A reference without an output means the
+    /// active output.
+    pub fn move_to_new_workspace(
+        &mut self,
+        reference: Option<(Option<Output>, usize)>,
+        below: bool,
+        focus: bool,
+    ) {
+        let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
+            return;
+        };
+
+        let activate = if focus {
+            ActivateWindow::Smart
+        } else {
+            ActivateWindow::No
+        };
+
+        if let Some(output) = output {
+            self.move_to_output(None, &output, Some(idx), activate);
+        } else {
+            // This animates the window and the view the same way as move-window-to-workspace,
+            // since the new workspace is a regular workspace by now.
+            let monitor = self.active_monitor().unwrap();
+            monitor.move_to_workspace(None, idx, activate);
+        }
+    }
+
+    /// Moves the focused column to a new workspace right below or above the reference workspace.
+    ///
+    /// Without a reference, uses the active workspace. A reference without an output means the
+    /// active output.
+    pub fn move_column_to_new_workspace(
+        &mut self,
+        reference: Option<(Option<Output>, usize)>,
+        below: bool,
+        focus: bool,
+    ) {
+        let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
+            return;
+        };
+
+        if let Some(output) = output {
+            self.move_column_to_output(&output, Some(idx), focus);
+        } else {
+            let monitor = self.active_monitor().unwrap();
+            monitor.move_column_to_workspace(idx, focus);
+        }
+    }
+
+    /// Adds a workspace right below or above the reference workspace to move the focused window
+    /// or column to.
+    ///
+    /// Returns the workspace's output (`None` for the active output) and index, or `None` if
+    /// there's nothing to move.
+    fn add_workspace_for_move(
+        &mut self,
+        reference: Option<(Option<Output>, usize)>,
+        below: bool,
+    ) -> Option<(Option<Output>, usize)> {
+        if let Some(InteractiveMoveState::Moving(_)) = &self.interactive_move {
+            return None;
+        }
+
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            return None;
+        };
+
+        // Check this before adding a workspace so that we don't leave a stray empty one.
+        monitors[*active_monitor_idx].active_window()?;
+
+        let (mon_idx, ref_idx) = match reference {
+            Some((Some(output), ref_idx)) => {
+                let mon_idx = monitors.iter().position(|mon| mon.output == output)?;
+                (mon_idx, ref_idx)
+            }
+            Some((None, ref_idx)) => (*active_monitor_idx, ref_idx),
+            None => {
+                let mon_idx = *active_monitor_idx;
+                (mon_idx, monitors[mon_idx].active_workspace_idx)
+            }
+        };
+
+        let mon = &mut monitors[mon_idx];
+        let ref_idx = ref_idx.min(mon.workspaces.len() - 1);
+        let idx = if below { ref_idx + 1 } else { ref_idx };
+        let new_idx = mon.add_or_reuse_empty_workspace_at(idx);
+
+        let output = (mon_idx != *active_monitor_idx).then(|| mon.output.clone());
+        Some((output, new_idx))
+    }
+
     pub fn move_column_to_workspace_up(&mut self, activate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
@@ -2247,11 +2379,11 @@ impl<W: LayoutElement> Layout<W> {
         workspace.expel_from_column();
     }
 
-    pub fn swap_window_in_direction(&mut self, direction: ScrollDirection) {
+    pub fn swap_window_in_direction(&mut self, direction: ScrollDirection, focus: bool) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.swap_window_in_direction(direction);
+        workspace.swap_window_in_direction(direction, focus);
     }
 
     pub fn toggle_column_tabbed_display(&mut self) {
@@ -2538,33 +2670,21 @@ impl<W: LayoutElement> Layout<W> {
 
             monitor.verify_invariants();
 
-            if idx == primary_idx {
-                for ws in &monitor.workspaces {
-                    if ws.original_output.matches(&monitor.output) {
-                        // This is the primary monitor's own workspace.
-                        continue;
-                    }
-
-                    let own_monitor_exists = monitors
-                        .iter()
-                        .any(|m| ws.original_output.matches(&m.output));
-                    assert!(
-                        !own_monitor_exists,
-                        "primary monitor cannot have workspaces for which their own monitor exists"
+            for workspace in &monitor.workspaces {
+                let preferred =
+                    workspace.find_preferred_output(monitors.iter().map(|monitor| &monitor.output));
+                let Some(preferred_idx) = preferred else {
+                    assert_eq!(
+                        idx, primary_idx,
+                        "workspace without a connected output candidate must be on the primary monitor"
                     );
-                }
-            } else {
-                assert!(
-                    monitor
-                        .workspaces
-                        .iter()
-                        .any(|workspace| workspace.original_output.matches(&monitor.output)),
-                    "secondary monitor must not have any non-own workspaces"
+                    continue;
+                };
+                assert_eq!(
+                    idx, preferred_idx,
+                    "workspace must be on its preferred connected output"
                 );
             }
-
-            // FIXME: verify that primary doesn't have any workspaces for which their own monitor
-            // exists.
 
             for workspace in &monitor.workspaces {
                 assert!(
@@ -2937,16 +3057,19 @@ impl<W: LayoutElement> Layout<W> {
                 primary_idx,
                 active_monitor_idx,
             } => {
-                let mon_idx = ws_config
-                    .open_on_output
-                    .as_deref()
-                    .map(|name| {
-                        monitors
-                            .iter_mut()
-                            .position(|monitor| output_matches_name(&monitor.output, name))
-                            .unwrap_or(*primary_idx)
-                    })
-                    .unwrap_or(*active_monitor_idx);
+                let mon_idx = if ws_config.open_on_output.is_empty() {
+                    *active_monitor_idx
+                } else {
+                    ws_config
+                        .open_on_output
+                        .iter()
+                        .find_map(|name| {
+                            monitors
+                                .iter()
+                                .position(|monitor| output_matches_name(&monitor.output, name))
+                        })
+                        .unwrap_or(*primary_idx)
+                };
                 let mon = &mut monitors[mon_idx];
 
                 let ws = Workspace::new_with_config(
@@ -3423,7 +3546,12 @@ impl<W: LayoutElement> Layout<W> {
             let ws = current.active_workspace();
 
             if ws.floating_is_active() {
-                self.move_to_output(None, output, None, ActivateWindow::Smart);
+                let activate = if activate {
+                    ActivateWindow::Smart
+                } else {
+                    ActivateWindow::No
+                };
+                self.move_to_output(None, output, target_ws_idx, activate);
                 return;
             }
 
@@ -3490,7 +3618,7 @@ impl<W: LayoutElement> Layout<W> {
         // Do not do anything if the output is already correct
         if current_idx == target_idx {
             // Just update the original output since this is an explicit movement action.
-            current.workspaces[old_idx].original_output = OutputId::new(&current.output);
+            current.workspaces[old_idx].original_outputs = vec![OutputId::new(&current.output)];
 
             return false;
         }
@@ -3501,7 +3629,7 @@ impl<W: LayoutElement> Layout<W> {
             current_idx == *active_monitor_idx && old_idx == current.active_workspace_idx;
 
         let mut ws = current.remove_workspace_by_idx(old_idx);
-        ws.original_output = OutputId::new(new_output);
+        ws.original_outputs = vec![OutputId::new(new_output)];
 
         let target = &mut monitors[target_idx];
         target.insert_workspace(ws, target.active_workspace_idx + 1, activate);
@@ -3555,6 +3683,31 @@ impl<W: LayoutElement> Layout<W> {
                 return;
             }
         }
+    }
+
+    pub fn set_windowed_fullscreen(&mut self, id: &W::Id, fullscreen: bool) {
+        let (_, window) = self.windows().find(|(_, win)| win.id() == id).unwrap();
+
+        if window.is_pending_windowed_fullscreen() == fullscreen {
+            return;
+        }
+
+        if window.pending_sizing_mode().is_fullscreen() {
+            // Remove the real fullscreen.
+            for ws in self.workspaces_mut() {
+                if ws.has_window(id) {
+                    ws.set_fullscreen(id, false);
+                    break;
+                }
+            }
+        }
+
+        // This will switch is_pending_fullscreen() to false right away.
+        self.with_windows_mut(|window, _| {
+            if window.id() == id {
+                window.request_windowed_fullscreen(fullscreen);
+            }
+        });
     }
 
     pub fn toggle_windowed_fullscreen(&mut self, id: &W::Id) {
@@ -4233,18 +4386,7 @@ impl<W: LayoutElement> Layout<W> {
 
                 let ws_idx = match insert_ws {
                     InsertWorkspace::Existing(ws_id) => mon.idx_of_ws(ws_id).unwrap(),
-                    InsertWorkspace::NewAt(ws_idx) => {
-                        if mon.options.layout.empty_workspace_above_first && ws_idx == 0 {
-                            // Reuse the top empty workspace.
-                            0
-                        } else if mon.workspaces.len() - 1 <= ws_idx {
-                            // Reuse the bottom empty workspace.
-                            mon.workspaces.len() - 1
-                        } else {
-                            mon.add_workspace_at(ws_idx);
-                            ws_idx
-                        }
-                    }
+                    InsertWorkspace::NewAt(ws_idx) => mon.add_or_reuse_empty_workspace_at(ws_idx),
                 };
 
                 match position {
@@ -4370,6 +4512,13 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         move_.output == *output
+    }
+
+    pub fn interactive_move_is_moving(&self) -> bool {
+        matches!(
+            &self.interactive_move,
+            Some(InteractiveMoveState::Moving(_))
+        )
     }
 
     pub fn dnd_update(&mut self, output: Output, pointer_pos_within_output: Point<f64, Logical>) {
