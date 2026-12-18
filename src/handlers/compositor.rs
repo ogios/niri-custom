@@ -58,6 +58,32 @@ impl CompositorHandler for State {
         let _span = trace_span!("commit", surface = %surface.id()).entered();
         trace!("commit");
 
+        // Smithay consumes damage and buffer assignments during import.
+        if self.niri.gpu_wake.enabled()
+            && self.niri.monitors_active
+            && self.backend.is_active()
+            && !self.niri.is_locked()
+            && with_states(surface, |states| {
+                use smithay::wayland::compositor::Damage;
+                let mut cached = states.cached_state.get::<SurfaceAttributes>();
+                let attrs = cached.current();
+                matches!(attrs.buffer, Some(BufferAssignment::NewBuffer(_)))
+                    && attrs.damage.iter().any(|damage| {
+                        let (w, h) = match damage {
+                            Damage::Surface(rect) => (rect.size.w, rect.size.h),
+                            Damage::Buffer(rect) => (rect.size.w, rect.size.h),
+                        };
+                        w > 0 && h > 0 && i64::from(w) * i64::from(h) >= 512 * 256
+                    })
+                    && smithay::desktop::utils::surface_primary_scanout_output(surface, states)
+                        .is_some()
+            })
+        {
+            self.niri
+                .gpu_wake
+                .notify(crate::gpu_wake::Activity::Content);
+        }
+
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
 

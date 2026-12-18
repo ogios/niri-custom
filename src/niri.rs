@@ -249,6 +249,7 @@ pub struct Niri {
 
     /// Clock for driving animations.
     pub clock: Clock,
+    pub(crate) gpu_wake: crate::gpu_wake::GpuWake,
 
     // Each workspace corresponds to a Space. Each workspace generally has one Output mapped to it,
     // however it may have none (when there are no outputs connected) or multiple (when mirroring).
@@ -1954,6 +1955,11 @@ impl State {
             xwls_changed = true;
         }
 
+        if config.debug.nvidia_gpu_wake != old_config.debug.nvidia_gpu_wake {
+            self.niri.gpu_wake = crate::gpu_wake::GpuWake::new(
+                config.debug.nvidia_gpu_wake && !matches!(self.backend, Backend::Headless(_)),
+            );
+        }
         *old_config = config;
 
         if let Some(outputs) = preserved_output_config {
@@ -2931,8 +2937,12 @@ impl Niri {
             )
             .unwrap();
 
+        let gpu_wake = crate::gpu_wake::GpuWake::new(
+            config_.debug.nvidia_gpu_wake && !matches!(backend, Backend::Headless(_)),
+        );
         drop(config_);
         let mut niri = Self {
+            gpu_wake,
             config,
             config_file_output_config,
             config_file_watcher: None,
@@ -5283,6 +5293,10 @@ impl Niri {
             state.unfinished_animations_remain |= self.screenshot_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= self.window_mru_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= state.screen_transition.is_some();
+
+            if state.unfinished_animations_remain {
+                self.gpu_wake.notify(crate::gpu_wake::Activity::Animation);
+            }
 
             // Also keep redrawing if the current cursor is animated.
             state.unfinished_animations_remain |= self

@@ -10,6 +10,7 @@ pub mod cursor;
 #[cfg(feature = "dbus")]
 pub mod dbus;
 pub mod frame_clock;
+mod gpu_wake;
 pub mod handlers;
 pub mod input;
 pub mod ipc;

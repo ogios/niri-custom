@@ -181,6 +181,21 @@ impl State {
     {
         let _span = tracy_client::span!("process_input_event");
 
+        if self.niri.gpu_wake.enabled() && !self.niri.is_locked() && self.backend.is_active() {
+            let wake = match &event {
+                InputEvent::Keyboard { event } => event.state() == KeyState::Pressed,
+                InputEvent::PointerButton { event } => event.state() == ButtonState::Pressed,
+                InputEvent::PointerAxis { .. }
+                | InputEvent::GestureSwipeBegin { .. }
+                | InputEvent::GesturePinchBegin { .. }
+                | InputEvent::TouchDown { .. } => true,
+                _ => false,
+            };
+            if wake {
+                self.niri.gpu_wake.notify(crate::gpu_wake::Activity::Input);
+            }
+        }
+
         // Make sure some logic like workspace clean-up has a chance to run before doing actions.
         self.niri.advance_animations();
 

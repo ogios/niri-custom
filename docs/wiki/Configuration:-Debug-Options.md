@@ -123,6 +123,37 @@ debug {
 }
 ```
 
+### `nvidia-gpu-wake`
+
+This fork can request a one-second GPU performance boost after a quiet period.
+The option is off by default and can be reloaded without restarting niri.
+
+```kdl
+debug {
+    nvidia-gpu-wake
+}
+```
+
+The following activity can trigger a request:
+
+- Key or pointer button presses, scrolling, touch-down, and the start of a
+  swipe or pinch. Pointer motion alone does not trigger a boost.
+- Layout, overview, and compositor UI animations.
+- A new buffer on a surface that had a primary output, with at least one
+  damage rectangle covering 131072 or more units of area in the coordinates
+  supplied by the client. This is a heuristic; a client can report full damage
+  for a small visual change.
+
+Each category requires four seconds of quiet and all categories share a
+four-second cooldown. A background thread keeps an NVIDIA client open and
+sends the requests. No GPU work is generated while waiting. The request
+does not guarantee clock speed or presentation time. It can increase power
+use, including during ordinary typing after a pause.
+
+Only tested with a single NVIDIA GPU on Linux x86_64, driver 620.85.02.
+Other versions are rejected because the interface uses the driver's internal
+RM ABI. Disable external boost bindings when enabling this option.
+
 ### `render-drm-device`
 
 Override the DRM device that niri will use for all rendering.
